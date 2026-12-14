@@ -406,6 +406,32 @@ export function підписНайдешевшого(latest, fuel, now = new Dat
   );
 }
 
+// Keep diagnostics useful without dumping captions, credentials, or Meta's free-text body.
+async function metaResult(stage, request) {
+  let response;
+  try {
+    response = await request();
+  } catch {
+    throw new Error(`ig-news Meta ${stage}: transport error`);
+  }
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new Error(`ig-news Meta ${stage}: HTTP ${response.status}, invalid JSON`);
+  }
+  if (response.ok && payload?.id && !payload.error) return payload;
+  const remote = payload?.error;
+  const fields = [`HTTP ${response.status}`];
+  if (remote?.type === 'OAuthException') fields.push('OAuthException');
+  if (Number.isSafeInteger(remote?.code)) fields.push(`code=${remote.code}`);
+  if (Number.isSafeInteger(remote?.error_subcode)) fields.push(`subcode=${remote.error_subcode}`);
+  if (typeof remote?.is_transient === 'boolean') fields.push(`transient=${remote.is_transient}`);
+  if (typeof remote?.fbtrace_id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(remote.fbtrace_id))
+    fields.push(`trace=${remote.fbtrace_id}`);
+  throw new Error(`ig-news Meta ${stage}: ${fields.join(', ')}`);
+}
+
 async function publish() {
   if (!token) return console.log('ig-news: INSTAGRAM_TOKEN не заданий — пропускаю');
 
@@ -417,26 +443,23 @@ async function publish() {
   if (posted.has(pick.url) && process.env.IG_FORCE !== '1')
     return console.log('ig-news: цю новину вже постили');
 
-  const me = await fetch(`${API}/me?fields=id,username&access_token=${token}`).then(r => r.json());
-  if (!me.id) throw new Error(`me: ${JSON.stringify(me)}`);
+  const me = await metaResult("account lookup", () => fetch(`${API}/me?fields=id,username&access_token=${token}`));
 
   const caption = captionForPublish(pick, await readJson('latest.json'));
 
-  const create = await fetch(`${API}/${me.id}/media`, {
+  const create = await metaResult("container creation", () => fetch(`${API}/${me.id}/media`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ image_url: `${RAW}/${pick.file}`, caption, access_token: token }),
-  }).then(r => r.json());
-  if (!create.id) throw new Error(`media: ${JSON.stringify(create)}`);
+  }));
 
   await waitReady(create.id, token);
 
-  const pub = await fetch(`${API}/${me.id}/media_publish`, {
+  const pub = await metaResult("publication", () => fetch(`${API}/${me.id}/media_publish`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ creation_id: create.id, access_token: token }),
-  }).then(r => r.json());
-  if (!pub.id) throw new Error(`publish: ${JSON.stringify(pub)}`);
+  }));
 
   posted.add(pick.url);
   await writeFile(

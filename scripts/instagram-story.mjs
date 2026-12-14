@@ -155,34 +155,72 @@ async function buildCard() {
   console.log(`story: картка ${file} (дані за ${latest.date})`);
 }
 
+function validDate(date) {
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const parsed = new Date(date);
+  return Number.isFinite(parsed.valueOf()) && parsed.toISOString().slice(0, 10) === date;
+}
+
+function validReservation(value) {
+  // The card filename uses the UTC rendering day; the watermark uses the price-data day.
+  const rendered = typeof value?.file === 'string' && /^story-(\d{4}-\d{2}-\d{2})\.jpg$/.exec(value.file);
+  return value && validDate(value.date) && rendered && validDate(rendered[1]) &&
+    typeof value.runId === 'string' && /^[1-9]\d*$/.test(value.runId) &&
+    typeof value.attempt === 'string' && /^[1-9]\d*$/.test(value.attempt);
+}
+
 function storyReservation(pick) {
   const { GITHUB_RUN_ID: runId, GITHUB_RUN_ATTEMPT: attempt } = process.env;
-  if (!/^\d+$/.test(runId ?? '') || !/^\d+$/.test(attempt ?? '') ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(pick.date) || !/^story-\d{4}-\d{2}-\d{2}\.jpg$/.test(pick.file)) {
-    throw new Error('Некоректний резерв сторіс');
+  const result = { date: pick.date, file: pick.file, runId, attempt };
+  const kyivToday = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Kyiv' }).format(new Date());
+  if (!validReservation(result) || result.date > kyivToday || result.file.slice(6, 16) > new Date().toISOString().slice(0, 10)) throw new Error('Некоректний резерв сторіс');
+  return result;
+}
+
+function storyWatermarks(state) {
+  const unresolved = state.unresolved === undefined ? [] : state.unresolved;
+  const hasPending = Object.hasOwn(state, 'pending');
+  if (!Array.isArray(unresolved) ||
+      unresolved.some((entry, i) => !validReservation(entry) || (i > 0 && unresolved[i - 1].date >= entry.date)) ||
+      (Object.hasOwn(state, 'lastDataDate') && !validDate(state.lastDataDate)) ||
+      (hasPending && !validReservation(state.pending))) {
+    throw new Error('Некоректний збережений резерв сторіс');
   }
-  return { date: pick.date, file: pick.file, runId, attempt };
+  const boundary = [state.lastDataDate, unresolved.at(-1)?.date].filter(Boolean).sort().at(-1);
+  if (hasPending && boundary && state.pending.date <= boundary) {
+    throw new Error('Суперечливий збережений резерв сторіс');
+  }
+  return { unresolved, boundary };
 }
 
 async function publish(reserveOnly) {
   if (!token) return console.log('story: INSTAGRAM_TOKEN не заданий — пропускаю');
 
   const state = await readStoryState();
-  if (reserveOnly && state.pending) {
-    throw new Error('Є незавершений резерв сторіс. Перевірте Instagram перед повтором');
-  }
+  const { unresolved, boundary } = storyWatermarks(state);
   const pick = await readJson('ig-story-pick.json');
   if (!pick?.file || pick.skip) return console.log('story: немає нових цін — пропускаю');
 
-  // Обмеження саме на ДАТУ ДАНИХ, а не на календарний день: інакше ранкова
-  // сторіс зі вчорашніми цінами займає слот, і коли вдень приходять свіжі —
-  // нова вже не виходить.
-  if (state.lastDataDate === pick.date && process.env.IG_FORCE !== '1')
-    return console.log(`story: ціни за ${pick.date} вже виходили — пропускаю`);
-
   const pending = storyReservation(pick);
+  if (boundary && pick.date < boundary) throw new Error('Резерв сторіс старіший за збережений стан');
+  if (boundary && pick.date === boundary && !state.pending && state.lastDataDate === pick.date &&
+      process.env.IG_FORCE !== '1') {
+    return console.log(`story: ціни за ${pick.date} вже виходили — пропускаю`);
+  }
+  if (boundary && pick.date === boundary) throw new Error('Резерв сторіс за цю дату вже записаний');
+
   if (reserveOnly) {
-    await writeFile(STORY_STATE, JSON.stringify({ ...state, pending }));
+    if (state.pending && (pending.date <= state.pending.date || pending.file <= state.pending.file ||
+        pending.runId === state.pending.runId || pending.attempt !== '1')) {
+      throw new Error('Є незавершений резерв сторіс. Дозволено лише свіжу дату в новому запуску');
+    }
+    const next = { ...state, pending };
+    if (state.pending) {
+      // Preserve the old outcome as unknown, never as success or as retryable work.
+      next.unresolved = [...unresolved, state.pending];
+      console.log(`story: попередній резерв за ${state.pending.date} залишено нез’ясованим, без повтору`);
+    }
+    await writeFile(STORY_STATE, JSON.stringify(next));
     return;
   }
   if (!state.pending || Object.entries(pending).some(([key, value]) => state.pending[key] !== value)) {
@@ -216,6 +254,7 @@ async function publish(reserveOnly) {
   await writeFile(
     STORY_STATE,
     JSON.stringify({
+      ...(unresolved.length ? { unresolved } : {}),
       lastDay: new Date().toISOString().slice(0, 10),
       lastDataDate: pick.date, // за якими саме цінами вийшла сторіс
       mediaId: pub.id,
