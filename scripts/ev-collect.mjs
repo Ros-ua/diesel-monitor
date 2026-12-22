@@ -3,15 +3,12 @@
 // Локації змінюються повільно — запускати раз на тиждень.
 // Запуск: node scripts/ev-collect.mjs
 
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile, rename, rm, mkdtemp, rmdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DATA_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public', 'data');
-const ENDPOINTS = [
-  'https://overpass-api.de/api/interpreter',
-  'https://overpass.kumi.systems/api/interpreter',
-];
+const ENDPOINT = 'https://overpass.private.coffee/api/interpreter';
 
 // Канонічні мережі + їх варіанти написання в OSM (для нормалізації operator/brand)
 const NETWORKS = [
@@ -69,40 +66,50 @@ function sockets(tags) {
   return out;
 }
 
-async function overpass(query) {
+export async function overpass(query, validate, { fetchFn = fetch, sleep = ms => new Promise(r => setTimeout(r, ms)), timeoutMs = 150_000 } = {}) {
   let lastErr;
   for (let attempt = 0; attempt < 3; attempt++) {
-    for (const url of ENDPOINTS) {
-      try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'diesel-monitor-ev' },
-          body: 'data=' + encodeURIComponent(query),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return await res.json();
-      } catch (e) {
-        lastErr = e;
-        console.log(`overpass ${url} (спроба ${attempt + 1}): ${e.message}`);
-      }
+    try {
+      const res = await fetchFn(ENDPOINT, {
+        signal: AbortSignal.timeout(timeoutMs),
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'diesel-monitor-ev (https://github.com/Ros-ua/diesel-monitor)' },
+        body: 'data=' + encodeURIComponent(query),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      return validate(data);
+    } catch (e) {
+      lastErr = e;
+      console.log(`overpass ${ENDPOINT} (спроба ${attempt + 1}): ${e.message}`);
     }
-    await new Promise(r => setTimeout(r, 8000));
+    if (attempt < 2) await sleep(8000 * (attempt + 1));
   }
   throw lastErr;
 }
 
-async function main() {
-  // Адмінмежа України (area) — Overpass віддає лише станції в межах країни,
-  // сусідні РФ/Молдова/Румунія/Білорусь відсікаються автоматично.
-  const query =
-    '[out:json][timeout:120];area["ISO3166-1"="UA"]["admin_level"="2"]->.ua;' +
-    'node["amenity"="charging_station"](area.ua);out body;';
-  const data = await overpass(query);
+export const QUERY =
+  '[out:json][timeout:120];area["ISO3166-1"="UA"]["admin_level"="2"]->.ua;' +
+  'node["amenity"="charging_station"](area.ua)->.stations;.stations out body;.stations out count;';
+
+// HTTP 200 does not guarantee a complete or fresh Overpass result.
+export function parseStations(data, previousCount, now = Date.now()) {
+  if (!data || data.remark || !Array.isArray(data.elements)) throw new Error('incomplete Overpass response');
+  const baseTime = Date.parse(data.osm3s?.timestamp_osm_base);
+  if (!Number.isFinite(baseTime) || now - baseTime > 3 * 86400_000 || baseTime > now + 300_000) throw new Error('stale/invalid OSM timestamp');
+  const areasTime = data.osm3s?.timestamp_areas_base;
+  if (areasTime && (!Number.isFinite(Date.parse(areasTime)) || now - Date.parse(areasTime) > 7 * 86400_000 || Date.parse(areasTime) > now + 300_000)) throw new Error('stale/invalid area timestamp');
+  const count = data.elements.at(-1);
+  const elements = data.elements.slice(0, -1);
+  if (count?.type !== 'count' || !/^\d+$/.test(String(count.tags?.nodes)) || Number(count.tags.nodes) !== elements.length) throw new Error('missing/mismatched final count');
+  const ids = new Set();
 
   // дефолтні беззмістовні назви OSM → null
   const DEF = /^(ev )?charging station|^зарядна станц|^charging|^station|^зарядка$/i;
   const stations = [];
-  for (const el of data.elements ?? []) {
+  for (const el of elements) {
+    if (el.type !== 'node' || !Number.isSafeInteger(el.id) || ids.has(el.id) || el.tags?.amenity !== 'charging_station' || !Number.isFinite(el.lat) || !Number.isFinite(el.lon)) throw new Error('invalid/duplicate station');
+    ids.add(el.id);
     const t = el.tags ?? {};
     const lat = el.lat ?? el.center?.lat;
     const lon = el.lon ?? el.center?.lon;
@@ -119,18 +126,31 @@ async function main() {
     });
   }
 
+  if (!Number.isSafeInteger(previousCount) || previousCount <= 0 || !stations.length || stations.length < previousCount * 0.75) throw new Error('station count unsafe: ' + stations.length + '/' + previousCount);
+  return stations;
+}
+
+export async function main({ dataFile = path.join(DATA_DIR, 'ev-stations.json'), now, ...transport } = {}) {
+  const previous = JSON.parse(await readFile(dataFile, 'utf8'));
+  if (!Array.isArray(previous.stations) || previous.count !== previous.stations.length || previous.count <= 0) throw new Error('invalid previous snapshot');
+  const stations = await overpass(QUERY, data => parseStations(data, previous.count, now ?? Date.now()), transport);
   const byNet = {};
   for (const s of stations) byNet[s.net || '—'] = (byNet[s.net || '—'] || 0) + 1;
 
-  await writeFile(
-    path.join(DATA_DIR, 'ev-stations.json'),
-    JSON.stringify({ updated: new Date().toISOString(), count: stations.length, stations })
-  );
+  const tempDir = await mkdtemp(dataFile + '.tmp-');
+  const tempFile = path.join(tempDir, 'snapshot.json');
+  try {
+    await writeFile(tempFile, JSON.stringify({ updated: new Date(now ?? Date.now()).toISOString(), count: stations.length, stations }), { flag: 'wx' });
+    await rename(tempFile, dataFile);
+  } finally {
+    await rm(tempFile, { force: true });
+    await rmdir(tempDir);
+  }
   console.log(`ev-stations.json: ${stations.length} станцій`);
   console.log('за мережами:', Object.entries(byNet).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}:${v}`).join(', '));
 }
 
-main().catch(e => {
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch(e => {
   console.error('ev-collect ЗБІЙ:', e.message);
   process.exit(1);
 });
