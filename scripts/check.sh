@@ -7,4 +7,4 @@ trap 'rm -rf -- "$check_home"' EXIT
 node_bin="$(command -v node)"
 env -i HOME="$check_home" PATH=/usr/local/bin:/usr/bin:/bin \
   LANG=C.UTF-8 LC_ALL=C.UTF-8 "$node_bin" --test \
-  scripts/test-story-guard.mjs scripts/test-news-diagnostics.mjs scripts/test-ev-collect.mjs tests/telegram-post.test.mjs
+  scripts/test-story-guard.mjs scripts/test-news-diagnostics.mjs scripts/test-ev-collect.mjs scripts/test-pages-artifact.mjs tests/telegram-post.test.mjs
