@@ -15,9 +15,11 @@ permissions: {}
 concurrency:
   group: collect
   cancel-in-progress: false
+  queue: max
 
 jobs:
   collect:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write # збір сам пушить оновлені дані
@@ -25,6 +27,7 @@ jobs:
       changed: ${{ steps.commit.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: bash scripts/sync-collect.sh
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           node-version: 22
@@ -52,9 +55,10 @@ jobs:
             # зрушила. Порівнюємо ДО коміту, бо скрипт дивиться на HEAD.
             if node scripts/змінилось.mjs; then meaningful=true; else meaningful=false; fi
             git commit -m "data: автооновлення цін $(date -u +%Y-%m-%d_%H:%M)"
-            git push
+            git push origin HEAD:main
             echo "changed=$meaningful" >> "$GITHUB_OUTPUT"
           fi
+      - run: bash scripts/sync-collect.sh
       - name: Пост у Telegram-канал
         id: telegram
         continue-on-error: true # падіння посту не валить збір цін
@@ -67,15 +71,6 @@ jobs:
         run: |
           echo '::warning title=Telegram::Відправлення цін у Telegram не підтверджено. Див. крок посту.'
           echo '⚠️ Відправлення цін у Telegram не підтверджено.' >> "$GITHUB_STEP_SUMMARY"
-      - name: Коміт стану посту
-        continue-on-error: true
-        run: |
-          git add public/data/tg-post.json public/data/tg-news-posted.json 2>/dev/null || true
-          if ! git diff --cached --quiet; then
-            git commit -m "data: стан tg-посту $(date -u +%Y-%m-%d_%H:%M)"
-            git pull --rebase --autostash origin main || true
-            git push
-          fi
 
   # Пуш від GITHUB_TOKEN не запускає deploy.yml, тому деплоїмо тут само
   deploy:

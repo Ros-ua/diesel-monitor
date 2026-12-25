@@ -23,7 +23,8 @@ const sign = v =>
 async function readJson(file, fallback = null) {
   try {
     return JSON.parse(await readFile(path.join(DATA_DIR, file), 'utf-8'));
-  } catch {
+  } catch (error) {
+    if (process.env.GITHUB_ACTIONS === 'true') throw error;
     return fallback;
   }
 }
@@ -58,14 +59,20 @@ async function main() {
     return;
   }
 
+  const guard = process.env.GITHUB_ACTIONS === 'true'
+    ? (await import('./lib/telegram-delivery.mjs')).delivery() : null;
   const latest = await readJson('latest.json');
   if (!latest?.avg?.dp) {
     console.log('tg: немає даних цін — пропускаю');
     return;
   }
 
-  const state = await readJson('tg-post.json', {});
-  if (state.lastDate === latest.date && process.env.TG_FORCE !== '1') {
+  const state = guard?.price ?? await readJson('tg-post.json', {});
+  if (guard && (!/^\d{4}-\d{2}-\d{2}$/.test(latest.date) ||
+      new Date(latest.date).toISOString().slice(0, 10) !== latest.date || latest.date < state.lastDate ||
+      latest.date > new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Kyiv' }).format(new Date())))
+    throw new Error('Некоректна або застаріла дата цін');
+  if (state.lastDate === latest.date && (guard || process.env.TG_FORCE !== '1')) {
     console.log(`tg: за ${latest.date} вже постили — пропускаю`);
     return;
   }
@@ -84,7 +91,11 @@ async function main() {
 
   // Найсвіжіша важлива новина дня (не нейтральна)
   const news = await readJson('news.json');
-  const top = (news?.items ?? []).find(n => n.impact !== 'neutral');
+  const postedState = guard?.news ?? await readJson('tg-news-posted.json', { urls: [] });
+  if (Object.hasOwn(postedState, 'pending')) throw new Error('Незавершена відправка Telegram');
+  const fresh = n => Date.parse(n.publishedAt) <= Date.now() && Date.parse(n.publishedAt) >= Date.now() - 12 * 3_600_000;
+  const top = (news?.items ?? []).find(n => n.impact !== 'neutral' && typeof n.url === 'string' &&
+    /^https?:\/\/\S+$/.test(n.url) && !postedState.urls.includes(n.url) && fresh(n));
   const newsBlock = top
     ? `\n\n${top.impact === 'up' ? '🔴' : '🟢'} ${esc(top.title)}`
     : '';
@@ -116,6 +127,8 @@ async function main() {
     console.log('tg: картка не згенерувалась — шлю текстом');
   }
 
+  guard?.reserve({ kind: 'prices', date: latest.date, url: top?.url });
+  if (top && !fresh(top)) throw new Error('Строк публікації новини минув');
   if (form) {
     await sendTelegram('sendPhoto', { body: form });
   } else {
@@ -132,26 +145,23 @@ async function main() {
 
   await writeFile(
     path.join(DATA_DIR, 'tg-post.json'),
-    JSON.stringify({ lastDate: latest.date, postedAt: new Date().toISOString() })
+    JSON.stringify({ ...state, lastDate: latest.date, postedAt: new Date().toISOString() })
   );
 
   // новину з цінового поста вносимо у список запощених,
   // щоб telegram-news.mjs не продублював її окремим постом
-  if (top?.url) {
-    const postedState = (await readJson('tg-news-posted.json', { urls: [] })) ?? { urls: [] };
-    if (!postedState.urls.includes(top.url)) {
-      postedState.urls.push(top.url);
-      // day/count лишаємо як є — це денна стеля новин у telegram-news.mjs
-      await writeFile(
-        path.join(DATA_DIR, 'tg-news-posted.json'),
-        JSON.stringify({
-          ...postedState,
-          urls: postedState.urls.slice(-300),
-          updated: new Date().toISOString(),
-        })
-      );
-    }
+  if (top || guard) {
+    // Ціновий допис не збільшує лічильник окремих дописів новин.
+    await writeFile(
+      path.join(DATA_DIR, 'tg-news-posted.json'),
+      JSON.stringify({
+        ...postedState,
+        urls: top ? [...postedState.urls, top.url].slice(-300) : postedState.urls,
+        updated: new Date().toISOString(),
+      })
+    );
   }
+  guard?.confirm();
   console.log(`tg: опубліковано пост за ${latest.date} у ${channel}`);
 }
 

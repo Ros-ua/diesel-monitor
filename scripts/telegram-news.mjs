@@ -1,10 +1,10 @@
-// Пости новин у Telegram-канал (запускається з news.yml кожні 2 години).
+// Пости новин у Telegram-канал (tg-post.yml).
 // Канал = «дзеркало ринку»: постить новини В ТОЙ БІК, куди йде тренд цін на дизель.
 //   тренд угору  → 🔴 новини подорожчання (impact=up)
 //   тренд униз   → 🟢 новини здешевлення (impact=down)
 //   бічний тренд → обидві сторони
 // (На САЙТІ показуються всі новини — фільтр за трендом лише для каналу.)
-// Стан — public/data/tg-news-posted.json (список URL, комітиться разом з новинами).
+// Стан — public/data/tg-news-posted.json (список URL і спільний резерв Telegram).
 //   env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHANNEL
 
 import { readFile, writeFile } from 'node:fs/promises';
@@ -13,12 +13,13 @@ import { fileURLToPath } from 'node:url';
 
 const DATA_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public', 'data');
 const SITE = 'https://diesel-monitor.pp.ua';
-// Ліміти можна перекрити env-змінними (для разового бекфілу архіву)
-const MAX_PER_RUN = Number(process.env.TG_NEWS_MAX) || 1; // 1 новина за запуск (не спамимо)
+// Локально ліміти можна перекрити для разового бекфілу архіву.
+const inActions = process.env.GITHUB_ACTIONS === 'true';
+const MAX_PER_RUN = inActions ? 1 : Number(process.env.TG_NEWS_MAX) || 1; // 1 новина за запуск (не спамимо)
 // Денна стеля. Без неї виходило ~10 новин на добу — для нішевого каналу це
 // читається як спам і дає відписки. Краще менше, але помітніше.
-const MAX_PER_DAY = Number(process.env.TG_NEWS_MAX_DAY) || 4;
-const FRESH_HOURS = Number(process.env.TG_NEWS_FRESH_HOURS) || 12; // лише свіжі
+const MAX_PER_DAY = inActions ? 4 : Number(process.env.TG_NEWS_MAX_DAY) || 4;
+const FRESH_HOURS = inActions ? 12 : Number(process.env.TG_NEWS_FRESH_HOURS) || 12; // лише свіжі
 const POSTED_CAP = 300;
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
@@ -32,7 +33,8 @@ const UA_SOURCES = new Set(['Економічна правда', 'УНІАН', '
 async function readJson(file, fallback = null) {
   try {
     return JSON.parse(await readFile(path.join(DATA_DIR, file), 'utf-8'));
-  } catch {
+  } catch (error) {
+    if (inActions) throw error;
     return fallback;
   }
 }
@@ -72,9 +74,12 @@ async function main() {
     return;
   }
 
+  const guard = inActions
+    ? (await import('./lib/telegram-delivery.mjs')).delivery() : null;
   const news = await readJson('news.json');
   const history = await readJson('history.json', { days: [] });
-  const state = await readJson('tg-news-posted.json', { urls: [] });
+  const state = guard?.news ?? await readJson('tg-news-posted.json', { urls: [] });
+  if (Object.hasOwn(state, 'pending')) throw new Error('Незавершена відправка Telegram');
   const posted = new Set(state.urls);
   const freshAfter = Date.now() - FRESH_HOURS * 3_600_000;
 
@@ -95,10 +100,10 @@ async function main() {
   const fresh = (news?.items ?? []).filter(
     n =>
       allowed.includes(n.impact) &&
-      n.url &&
+      typeof n.url === 'string' && /^https?:\/\/\S+$/.test(n.url) &&
       !posted.has(n.url) &&
       n.publishedAt &&
-      new Date(n.publishedAt).getTime() >= freshAfter
+      new Date(n.publishedAt).getTime() >= freshAfter && Date.parse(n.publishedAt) <= Date.now()
   );
 
   // Український ринок ближчий читачу, ніж світові танкери — свої новини першими.
@@ -131,8 +136,12 @@ async function main() {
       `\n\n<i>${esc(n.source)}</i>` +
       `\n⛽ <a href="${SITE}">diesel-monitor.pp.ua</a>`;
 
+    guard?.reserve({ kind: 'news', url: n.url, day: today });
+    if (new Date().toISOString().slice(0, 10) !== today || Date.parse(n.publishedAt) < Date.now() - FRESH_HOURS * 3_600_000)
+      throw new Error('Строк публікації минув');
     const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST',
+      signal: AbortSignal.timeout(25000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: channel,
@@ -142,21 +151,23 @@ async function main() {
       }),
     }).then(r => r.json());
 
-    if (!res.ok) throw new Error(`Telegram API: ${JSON.stringify(res)}`);
+    if (res?.ok !== true) throw new Error('Telegram: відправку не підтверджено');
     posted.add(n.url);
     console.log(`tg-news: опубліковано «${n.title.slice(0, 60)}»`);
-    await new Promise(r => setTimeout(r, 3100));
+    if (candidates.length > 1) await new Promise(r => setTimeout(r, 3100));
   }
 
   await writeFile(
     path.join(DATA_DIR, 'tg-news-posted.json'),
     JSON.stringify({
+      ...state,
       urls: [...posted].slice(-POSTED_CAP),
       day: today,
       count: todayCount + candidates.length,
       updated: new Date().toISOString(),
     })
   );
+  guard?.confirm();
 }
 
 main().catch(e => {

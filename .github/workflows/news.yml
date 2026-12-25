@@ -15,9 +15,11 @@ permissions: {}
 concurrency:
   group: collect
   cancel-in-progress: false
+  queue: max
 
 jobs:
   news:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write # збір сам пушить оновлені дані
@@ -25,6 +27,7 @@ jobs:
       changed: ${{ steps.commit.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: bash scripts/sync-collect.sh
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           node-version: 22
@@ -46,13 +49,7 @@ jobs:
             # коміту, бо скрипт порівнює робочу теку з HEAD.
             if node scripts/змінилось.mjs; then meaningful=true; else meaningful=false; fi
             git commit -m "data: автооновлення новин $(date -u +%Y-%m-%d_%H:%M)"
-            # інший робочий процес міг запушити раніше — підтягуємо й пробуємо ще раз
-            for i in 1 2 3; do
-              git push && break
-              echo "push відхилено (спроба $i) — підтягую зміни"
-              git pull --rebase --autostash origin main || true
-              sleep 3
-            done
+            git push origin HEAD:main
             echo "changed=$meaningful" >> "$GITHUB_OUTPUT"
           fi
 
