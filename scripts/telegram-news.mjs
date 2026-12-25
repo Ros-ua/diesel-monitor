@@ -141,6 +141,7 @@ async function main() {
       throw new Error('Строк публікації минув');
     const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST',
+      signal: AbortSignal.timeout(25000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: channel,

@@ -17,7 +17,7 @@ const article = {
 };
 const initial = { day: '2026-12-25', count: 3, urls: [] };
 
-function fixture(t) {
+function fixture(t, independent = false) {
   const root = mkdtempSync(join(tmpdir(), 'diesel-queue-'));
   t.after(() => rmSync(root, { force: true, recursive: true }));
   const seed = join(root, 'seed'),
@@ -73,7 +73,12 @@ function fixture(t) {
   git(root, 'clone', '--bare', seed, origin);
   git(seed, 'remote', 'add', 'origin', origin);
   git(root, 'clone', '--depth=1', pathToFileURL(origin).href, a);
-  git(a, 'worktree', 'add', '--detach', b, sha);
+  if (independent) {
+    git(root, 'clone', '--depth=1', pathToFileURL(origin).href, b);
+    for (const cwd of [a, b]) assert.equal(git(cwd, 'rev-parse', '--is-shallow-repository'), 'true');
+  } else {
+    git(a, 'worktree', 'add', '--detach', b, sha);
+  }
   assert.equal(git(a, 'rev-parse', 'HEAD'), git(b, 'rev-parse', 'HEAD'));
   const advance = () => {
     git(seed, 'commit', '-am', 'main advanced');
@@ -92,10 +97,26 @@ function fixture(t) {
       constructor(...args){super(...(args.length ? args : [time]))}
       static now(){return time}
     };
+    let deadline;
+    if (process.env.FAIL === 'hang') {
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      AbortSignal.timeout = ms => {
+        deadline = ms;
+        return timeout(40);
+      };
+    }
     globalThis.fetch = async (url, opts) => {
       const method = new URL(url).pathname.split('/').at(-1);
       const text = method === 'sendPhoto' ? opts.body.get('caption') : JSON.parse(opts.body).text;
       appendFileSync(process.env.LOG, method + (text.includes('FIXTURE') ? '+article' : '') + '\\n');
+      if (process.env.FAIL === 'hang') return new Promise((resolve, reject) => {
+        const watchdog = setTimeout(() => reject(new Error('no abort')), 2000);
+        opts.signal?.addEventListener('abort', () => {
+          clearTimeout(watchdog);
+          appendFileSync(process.env.LOG, deadline + ':' + opts.signal.reason.name + '\\n');
+          reject(opts.signal.reason);
+        }, { once: true });
+      });
       if (process.env.FAIL === 'timeout') throw new Error('unknown');
       if (process.env.FAIL === 'write') renameSync('public/data','public/moved');
       return Response.json({ok:true});
@@ -282,4 +303,22 @@ test('ambiguous or invalid identities never grant a new delivery', (t) => {
   sync(a);
   send(a, 'post', true);
   assert.deepEqual(calls(), []);
+});
+
+test('hung sendMessage aborts at its deadline and stays reserved across shallow clones', (t) => {
+  const { a, b, git, origin, put, advance, sync, send, read, calls } = fixture(t, true);
+  put(ledger, { ...initial, count: 2 });
+  advance();
+  sync(a);
+  send(a, 'news', true, { FAIL: 'hang' });
+  const reserved = read();
+  assert.equal(reserved.pending.url, article.url);
+  assert.equal(reserved.count, 2);
+  assert.deepEqual(reserved.urls, []);
+  sync(b);
+  assert.equal(git(b, 'rev-parse', 'HEAD'), git(origin, 'rev-parse', 'main'));
+  send(b, 'news', true);
+  send(b, 'post', true);
+  assert.deepEqual(read(), reserved);
+  assert.deepEqual(calls(), ['sendMessage+article', '25000:TimeoutError']);
 });
