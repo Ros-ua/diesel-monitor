@@ -16,7 +16,7 @@
  *
  * ЗАПУСК:  node scripts/tests-collect.mjs
  */
-import { writeFileSync, readFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, cpSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, cpSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -401,11 +401,162 @@ const СЦЕНАРІЇ = [
       ['збір чесно впав', з.код, 1],
     ],
   },
+  {
+    імя: 'stale minfin pages must never roll back latest or history',
+    мережа:{tm:{тіло:СТОРІНКА_TM.replaceAll(сьогодні,вчора)},reg:{тіло:СТОРІНКА_REG.replaceAll(сьогодні,вчора)},avg:{тіло:СТОРІНКА_AVG.replaceAll(сьогодні,вчора)},rss:{тіло:`<rss><channel><item><title>Ціни на дизель</title><link>https://example.test/fixture</link><description>Дизель</description><pubDate>${new Date().toUTCString()}</pubDate></item></channel></rss>`}},
+    до:{'latest.json':{date:isoДата(сьогодні),collectedAt:'2026-01-01T00:00:00Z',avg:{dp:61,a95:68},networksDate:isoДата(сьогодні),networks:{ОККО:{dp:61,a95:68}}},'history.json':{updated:'fixture',days:[{date:isoДата(вчора),avg:{dp:62},usd:40,brent:75},{date:isoДата(сьогодні),avg:{dp:61}}]}},
+    чекаємо:(з)=>[['run success',з.код,0],['latest stays at newer date',з.latest?.date,isoДата(сьогодні)],['latest newer diesel price preserved',з.latest?.avg?.dp,61],['latest networks retain newer date',з.latest?.networksDate,isoДата(сьогодні)],['latest original collection timestamp',з.latest?.collectedAt,'2026-01-01T00:00:00Z'],['history is byte-identical',з.historyRaw,JSON.stringify({updated:'fixture',days:[{date:isoДата(вчора),avg:{dp:62},usd:40,brent:75},{date:isoДата(сьогодні),avg:{dp:61}}]})],['warning recorded',з.журнал?.тривоги?.some(x=>x.includes('latest/history')),true],['stale marker',з.журнал?.stalePriceSnapshot,true],['snapshot not published',з.журнал?.priceSnapshotPublished,false],['history not updated',з.журнал?.priceHistoryUpdated,false],['source date',з.журнал?.priceDataDate,isoДата(вчора)],['retained date',з.журнал?.retainedLatestDate,isoДата(сьогодні)],['average flag false',з.журнал?.ok?.averages,false],['network flag false',з.журнал?.ok?.networks,false],['independent factors still collected',з.factors?.days?.at(-1)?.date,isoДата(сьогодні)],['independent news collected',з.news?.items?.some(x=>x.url==='https://example.test/fixture'),true]],
+  },
+  {
+    імя: 'same-date snapshot can be corrected',мережа:{},
+    до:{'latest.json':{date:isoДата(сьогодні),avg:{dp:61,a95:68},networks:{ОККО:{dp:61,a95:68}}}},
+    чекаємо:(з)=>[['run success',з.код,0],['same day updated',з.latest?.date,isoДата(сьогодні)],['same day price corrected',з.latest?.avg?.dp,60],['snapshot published',з.журнал?.priceSnapshotPublished,true],['history updated',з.журнал?.priceHistoryUpdated,true]],
+  },
+  {
+    імя: 'newer snapshot replaces older date',мережа:{},
+    до:{'latest.json':{date:isoДата(вчора),avg:{dp:61,a95:68}}},
+    чекаємо:(з)=>[['run success',з.код,0],['new day updated',з.latest?.date,isoДата(сьогодні)],['new day price',з.latest?.avg?.dp,60],['snapshot published',з.журнал?.priceSnapshotPublished,true],['history updated',з.журнал?.priceHistoryUpdated,true]],
+  },
+  ...['9999-99-99','2026-02-30','not-a-date',null].map(badDate=>({
+    імя: `invalid retained date ${JSON.stringify(badDate)} does not freeze collection`, мережа:{},
+    до:{'latest.json':{date:badDate,avg:{dp:61,a95:68},networks:{ОККО:{dp:61,a95:68}}}},
+    чекаємо:(з)=>[['run success',з.код,0],['current date recovered',з.latest?.date,isoДата(сьогодні)],['current price published',з.latest?.avg?.dp,60],['invalid marker',з.журнал?.invalidRetainedPriceDate,true],['invalid warning',з.журнал?.тривоги?.some(x=>x.includes('календарною ISO-датою')),true],['snapshot published',з.журнал?.priceSnapshotPublished,true],['history updated',з.журнал?.priceHistoryUpdated,true],['no stale marker',з.журнал?.stalePriceSnapshot,undefined]],
+  })),
+  {
+    імя: 'valid future retained date is held, not silently discarded', мережа:{},
+    до:{'latest.json':{date:'2099-12-31',avg:{dp:61,a95:68}},'history.json':{updated:'fixture',days:[{date:'2099-12-31',avg:{dp:61}}]}},
+    чекаємо:(з)=>[['run success',з.код,0],['future date retained',з.latest?.date,'2099-12-31'],['old price retained',з.latest?.avg?.dp,61],['future marker',з.журнал?.futureRetainedPriceDate,true],['future diagnostic',з.журнал?.тривоги?.some(x=>x.includes('у майбутньому')),true],['stale marker',з.журнал?.stalePriceSnapshot,true],['snapshot not published',з.журнал?.priceSnapshotPublished,false],['history unchanged',з.historyRaw,JSON.stringify({updated:'fixture',days:[{date:'2099-12-31',avg:{dp:61}}]})]],
+  },
+  {
+    імя: 'latest EIO after history write, stale retry preserves both, fresh retry recovers',
+    до:{'latest.json':{date:isoДата(вчора),collectedAt:'fixture',avg:{dp:61,a95:68}},'history.json':{updated:'fixture',days:[{source:'minfin',date:isoДата(вчора),avg:{dp:61}}]}},
+    етапи:[{мережа:{},latestEio:true},{мережа:{tm:{тіло:СТОРІНКА_TM.replaceAll(сьогодні,вчора)},reg:{тіло:СТОРІНКА_REG.replaceAll(сьогодні,вчора)},avg:{тіло:СТОРІНКА_AVG.replaceAll(сьогодні,вчора)},rss:{тіло:`<rss><channel><item><title>Ціни на дизель</title><link>https://example.test/recovery</link><description>Дизель</description><pubDate>${new Date().toUTCString()}</pubDate></item></channel></rss>`} }},{мережа:{}}],
+    чекаємо:(з)=>{const [first,stale,fresh]=з.етапи;return [
+      ['first actual EIO exits 1',first.код,1],['first history accepted new date',first.історія?.days?.at(-1)?.date,isoДата(сьогодні)],['first history accepted avg',first.історія?.days?.at(-1)?.avg?.dp,60],['first latest still old',first.latest?.date,isoДата(вчора)],['no false completed runlog',first.журнал,null],
+      ['stale retry exit 0',stale.код,0],['latest bytes retained',stale.latestRaw,first.latestRaw],['history bytes retained',stale.historyRaw,first.historyRaw],['recovery inconsistency marked',stale.журнал?.historyAheadOfLatest,true],['accepted history date',stale.журнал?.acceptedHistoryDate,isoДата(сьогодні)],['watermark from history',stale.журнал?.priceWatermarkDate,isoДата(сьогодні)],['not published',stale.журнал?.priceSnapshotPublished,false],['not updated',stale.журнал?.priceHistoryUpdated,false],['factors survive',stale.factors?.days?.at(-1)?.date,isoДата(сьогодні)],['news survives',stale.news?.items?.some(x=>x.url==='https://example.test/recovery'),true],
+      ['fresh recovery succeeds',fresh.код,0],['fresh latest catches history',fresh.latest?.date,isoДата(сьогодні)],['fresh published',fresh.журнал?.priceSnapshotPublished,true],['fresh history written',fresh.журнал?.priceHistoryUpdated,true],['fresh no stale marker',fresh.журнал?.stalePriceSnapshot,undefined],['fresh accepted avg',fresh.latest?.avg?.dp,60],
+    ];},
+  },
+  {
+    імя: 'missing latest with accepted history does not reconstruct or regress',
+    мережа:{tm:{тіло:СТОРІНКА_TM.replaceAll(сьогодні,вчора)},reg:{тіло:СТОРІНКА_REG.replaceAll(сьогодні,вчора)},avg:{тіло:СТОРІНКА_AVG.replaceAll(сьогодні,вчора)}},
+    до:{'history.json':{days:[{source:'minfin',date:isoДата(сьогодні),avg:{dp:61}}]}},
+    чекаємо:(з)=>[['run success',з.код,0],['latest remains absent',з.latest,null],['history byte-identical',з.historyRaw,JSON.stringify({days:[{source:'minfin',date:isoДата(сьогодні),avg:{dp:61}}]})],['recovery marker',з.журнал?.historyAheadOfLatest,true],['retained latest absent',з.журнал?.retainedLatestDate,null],['watermark today',з.журнал?.priceWatermarkDate,isoДата(сьогодні)]],
+  },
+  ...[
+    {source:'minfin',date:isoДата(сьогодні),networks:{ОККО:{dp:60}}},
+    {source:'minfin',date:'9999-99-99',avg:{dp:60}},
+    {source:'minfin',date:'2026-02-30',avg:{dp:60}},
+    {source:'minfin',date:'2099-12-31',avg:{dp:60}},
+    {source:'wayback',date:isoДата(сьогодні),avg:{dp:60}},
+    {source:'minfin',date:isoДата(сьогодні),avg:{dp:'60'}},
+    {source:'minfin',date:isoДата(сьогодні),avg:{dp:null}},
+    {source:'minfin',date:isoДата(сьогодні),avg:{dp:4}},
+    {source:'minfin',date:isoДата(сьогодні),avg:{dp:501}},
+  ].map(row=>({
+    імя:`history row without accepted avg cannot freeze collection: ${JSON.stringify(row)}`,
+    мережа:{tm:{тіло:СТОРІНКА_TM.replaceAll(сьогодні,вчора)},reg:{тіло:СТОРІНКА_REG.replaceAll(сьогодні,вчора)},avg:{тіло:СТОРІНКА_AVG.replaceAll(сьогодні,вчора)}},
+    до:{'latest.json':{date:isoДата(вчора),avg:{dp:61}},'history.json':{days:[row]}},
+    чекаємо:(з)=>[['run success',з.код,0],['date unchanged',з.latest?.date,isoДата(вчора)],['same-day correction',з.latest?.avg?.dp,60],['no history inconsistency',з.журнал?.historyAheadOfLatest,undefined],['published',з.журнал?.priceSnapshotPublished,true]],
+  })),
+  ...[
+    {now:'2026-12-27T12:00:00Z',hold:true},
+    {now:'2026-12-27T22:30:00Z',hold:false}, // 28th already in Kyiv, still 27th UTC
+  ].map(({now,hold})=>({
+    імя: `future retained date versus Kyiv rollover ${now}`,
+    now,
+    мережа:{tm:{тіло:СТОРІНКА_TM.replaceAll(сьогодні,'28.12.2026')},reg:{тіло:СТОРІНКА_REG.replaceAll(сьогодні,'28.12.2026')},avg:{тіло:СТОРІНКА_AVG.replaceAll(сьогодні,'28.12.2026')}},
+    до:{'latest.json':{date:'2026-12-28',avg:{dp:61,a95:68},collectedAt:'fixture'},'history.json':{updated:'fixture',days:[{source:'minfin',date:'2026-12-28',avg:{dp:61}}]}},
+    чекаємо:(з)=>[['run success',з.код,0],['current date kept',з.latest?.date,'2026-12-28'],['price hold or corrected',з.latest?.avg?.dp,hold?61:60],['future marker',з.журнал?.futureRetainedPriceDate,hold?true:undefined],['not older comparator',з.журнал?.stalePriceSnapshot,undefined],['published only valid Kyiv day',з.журнал?.priceSnapshotPublished,!hold],['history updated only valid Kyiv day',з.журнал?.priceHistoryUpdated,!hold],['history dp hold or corrected',з.історія?.days?.at(-1)?.avg?.dp,hold?61:60],['history bytes exact when held',hold?з.historyRaw:null,hold?JSON.stringify({updated:'fixture',days:[{source:'minfin',date:'2026-12-28',avg:{dp:61}}]}):null],['latest bytes exact when held',hold?з.latestRaw:null,hold?JSON.stringify({date:'2026-12-28',avg:{dp:61,a95:68},collectedAt:'fixture'}):null]],
+  })),
+  ...[
+    {date:'28.12.2026',flag:'futureIncomingPriceDate',missing:false},
+    {date:'28.12.2026',flag:'futureIncomingPriceDate',missing:true},
+    {date:'31.02.2026',flag:'invalidIncomingPriceDate',missing:false},
+    {date:'31.02.2026',flag:'invalidIncomingPriceDate',missing:true},
+  ].map(({date,flag,missing})=>({
+    імя:`invalid or future incoming date never replaces price files: ${date}, missing ${missing}`,
+    now:'2026-12-27T12:00:00Z',
+    мережа:{tm:{тіло:СТОРІНКА_TM.replaceAll(сьогодні,date)},reg:{тіло:СТОРІНКА_REG.replaceAll(сьогодні,date)},avg:{тіло:СТОРІНКА_AVG.replaceAll(сьогодні,date)},rss:{тіло:'<rss><channel><item><title>Ціни на дизель</title><link>https://example.test/date</link><description>Дизель</description><pubDate>Sun, 27 Dec 2026 10:00:00 GMT</pubDate></item></channel></rss>'}},
+    до:missing?{}:{'latest.json':{date:'2026-12-26',avg:{dp:61},collectedAt:'fixture'},'history.json':{updated:'fixture',days:[{source:'minfin',date:'2026-12-26',avg:{dp:61}}]}},
+    чекаємо:(з)=>[['exit matches price availability',з.код,flag==='invalidIncomingPriceDate'?1:0],['latest exact or missing',з.latestRaw,missing?null:JSON.stringify({date:'2026-12-26',avg:{dp:61},collectedAt:'fixture'})],['history exact or missing',з.historyRaw,missing?null:JSON.stringify({updated:'fixture',days:[{source:'minfin',date:'2026-12-26',avg:{dp:61}}]})],['incoming date marker',з.журнал?.[flag],true],['not published',з.журнал?.priceSnapshotPublished,false],['history deferred',з.журнал?.priceHistoryUpdated,false],['independent factors',з.factors?.days?.at(-1)?.date,'2026-12-27'],['independent news',з.news?.items?.some(x=>x.url==='https://example.test/date'),true]],
+  })),
+  {
+    імя:'future UTC date is real current Kyiv day', now:'2026-12-27T22:30:00Z',
+    мережа:{tm:{тіло:СТОРІНКА_TM.replaceAll(сьогодні,'28.12.2026')},reg:{тіло:СТОРІНКА_REG.replaceAll(сьогодні,'28.12.2026')},avg:{тіло:СТОРІНКА_AVG.replaceAll(сьогодні,'28.12.2026')}},
+    чекаємо:(з)=>[['run success',з.код,0],['current Kyiv published',з.latest?.date,'2026-12-28'],['history current Kyiv',з.історія?.days?.at(-1)?.date,'2026-12-28'],['no false future marker',з.журнал?.futureIncomingPriceDate,undefined],['published',з.журнал?.priceSnapshotPublished,true]],
+  },
+  ...['history.json','latest.json'].flatMap(file=>['partial','sync','rename'].map(fault=>({
+    імя:`atomic ${fault} failure on ${file} preserves prior valid bytes`,
+    до:{'latest.json':{date:isoДата(сьогодні),avg:{dp:61,a95:68},collectedAt:'fixture'},'history.json':{updated:'fixture',days:[{source:'minfin',date:isoДата(вчора),avg:{dp:62}},{source:'minfin',date:isoДата(сьогодні),avg:{dp:61}}]}},
+    етапи:[{мережа:{},atomicFault:{file,phase:fault}},{мережа:{}}],
+    чекаємо:(з)=>{const [broken,retry]=з.етапи;return [['injected EIO exit',broken.код,1],['prior target bytes preserved',file==='history.json'?broken.historyRaw:broken.latestRaw,file==='history.json'?JSON.stringify({updated:'fixture',days:[{source:'minfin',date:isoДата(вчора),avg:{dp:62}},{source:'minfin',date:isoДата(сьогодні),avg:{dp:61}}]}):JSON.stringify({date:isoДата(сьогодні),avg:{dp:61,a95:68},collectedAt:'fixture'})],['ordinary failure owns no leftover',broken.temps,[]],['no completed log after write EIO',broken.журнал,null],['retry success',retry.код,0],['history older row preserved',retry.історія?.days?.some(x=>x.date===isoДата(вчора)),true],['retry current avg',retry.latest?.avg?.dp,60],['retry no leftover',retry.temps,[]]];},
+  }))),
+  ...[
+    {file:'history.json',raw:'{"days":',error:'invalid-json'},
+    {file:'latest.json',raw:'{"date":',error:'invalid-json'},
+    {file:'history.json',raw:'{"days":null}',error:'invalid-schema'},
+    {file:'history.json',raw:'{"days":[null]}',error:'invalid-schema'},
+    {file:'latest.json',raw:'[]',error:'invalid-schema'},
+    {file:'latest.json',raw:'null',error:'invalid-schema'},
+    {file:'latest.json',raw:'{}',error:'invalid-schema'},
+    {file:'history.json',readError:true,error:'read-error'},
+    {file:'latest.json',readError:true,error:'read-error'},
+  ].map(({file,raw,readError,error})=>({
+    імя:`unreadable price state ${file}: ${error}`,
+    мережа:{rss:{тіло:`<rss><channel><item><title>Ціни на дизель</title><link>https://example.test/state</link><description>Дизель</description><pubDate>${new Date().toUTCString()}</pubDate></item></channel></rss>`}},
+    до:{'latest.json':{date:isoДата(сьогодні),avg:{dp:61}},'history.json':{days:[{source:'minfin',date:isoДата(вчора),avg:{dp:62}}]}},
+    rawInput:raw===undefined?{}:{[file]:raw},readErrorFile:readError?file:null,
+    чекаємо:(з)=>[['explicit failure exit',з.код,1],['latest bytes preserved',з.latestRaw,file==='latest.json'&&raw!==undefined?raw:JSON.stringify({date:isoДата(сьогодні),avg:{dp:61}})],['history bytes preserved',з.historyRaw,file==='history.json'&&raw!==undefined?raw:JSON.stringify({days:[{source:'minfin',date:isoДата(вчора),avg:{dp:62}}]})],['error recorded',з.журнал?.priceStateErrors?.[file],error],['not published',з.журнал?.priceSnapshotPublished,false],['history deferred',з.журнал?.priceHistoryUpdated,false],['factors independent',з.factors?.days?.at(-1)?.date,isoДата(сьогодні)],['news independent',з.news?.items?.some(x=>x.url==='https://example.test/state'),true]],
+  })),
+  {імя:'legitimate empty history array initializes normally',мережа:{},до:{'history.json':{days:[]}},чекаємо:(з)=>[['run success',з.код,0],['current row added',з.історія?.days?.length,1],['published',з.журнал?.priceSnapshotPublished,true],['no error',з.журнал?.priceStateErrors,undefined]]},
 ];
 
 // ── гачок мережі: пишемо у тимчасову теку ──
-function гачок(мережа) {
+function гачок(мережа, latestEio = false, now = null, atomicFault = null, readErrorFile = null) {
   return `
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
+const fixedTime = ${JSON.stringify(now)};
+if (fixedTime) {
+  const RealDate = Date;
+  globalThis.Date = class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [fixedTime])); }
+    static now() { return new RealDate(fixedTime).getTime(); }
+  };
+}
+const fault = ${JSON.stringify(atomicFault)} || (${JSON.stringify(latestEio)} ? {file:'latest.json',phase:'before-write'} : null);
+const readError = ${JSON.stringify(readErrorFile)};
+if (fault) {
+  const realOpen = fsp.open;
+  fsp.open = async (target,...args) => {
+    const h = await realOpen(target,...args);
+    if (path.basename(String(target)).startsWith('.'+fault.file+'.') && ['partial','before-write'].includes(fault.phase)) {
+      const write = h.writeFile.bind(h);
+      h.writeFile = async (data,...opts) => {
+        if (fault.phase==='partial') await write(String(data).slice(0,7),...opts);
+        throw Object.assign(new Error('synthetic atomic EIO before rename'), {code:'EIO'});
+      };
+    }
+    if (path.basename(String(target)).startsWith('.'+fault.file+'.') && fault.phase==='sync') h.sync=async()=>{ throw Object.assign(new Error('synthetic atomic EIO before rename'),{code:'EIO'}); };
+    return h;
+  };
+  const realRename=fsp.rename;
+  fsp.rename=async (from,to)=>{
+    if (fault.phase==='rename' && path.basename(String(to))===fault.file) throw Object.assign(new Error('synthetic atomic EIO before rename'),{code:'EIO'});
+    return realRename(from,to);
+  };
+}
+if (readError) {
+  const realRead=fsp.readFile;
+  fsp.readFile=async (target,...args)=>{
+    if (path.basename(String(target))===readError) throw Object.assign(new Error('synthetic EACCES'),{code:'EACCES'});
+    return realRead(target,...args);
+  };
+}
+syncBuiltinESMExports();
+
 const МЕРЕЖА = ${JSON.stringify(мережа)};
 const СТОРІНКИ = ${JSON.stringify({
     tm: СТОРІНКА_TM, reg: СТОРІНКА_REG, detail: СТОРІНКА_ПУСТА, avg: СТОРІНКА_AVG,
@@ -446,30 +597,34 @@ function прогнати(сц) {
     mkdirSync(path.join(корінь, 'public/data'), { recursive: true });
     for (const [ім, вміст] of Object.entries(сц.до ?? {}))
       writeFileSync(path.join(корінь, 'public/data', ім), JSON.stringify(вміст));
+    for (const [ім, raw] of Object.entries(сц.rawInput ?? {})) writeFileSync(path.join(корінь,'public/data',ім),raw);
     const гачокФайл = path.join(корінь, 'гачок.mjs');
-    writeFileSync(гачокФайл, гачок(сц.мережа));
-
-    let код = 0;
-    try {
-      execFileSync(process.execPath,
-        ['--import', 'file:///' + гачокФайл.replace(/\\/g, '/'), 'scripts/collect.mjs'],
-        { cwd: корінь, stdio: 'pipe', timeout: 120000 });
-    } catch (e) {
-      код = e.status ?? 1;
-    }
-
     const читати = ім => {
       const f = path.join(корінь, 'public/data', ім);
-      return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : null;
+      try { return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : null; } catch { return null; }
     };
-    const лог = читати('collect-log.json');
-    return {
-      код,
-      latest: читати('latest.json'),
-      історія: читати('history.json'),
-      журнал: лог?.runs?.[лог.runs.length - 1] ?? null,
+    const raw = ім => {
+      const f = path.join(корінь, 'public/data', ім);
+      return existsSync(f) ? readFileSync(f,'utf8') : null;
     };
+    const results=[];
+    for (const step of сц.етапи ?? [сц]) {
+      writeFileSync(гачокФайл, гачок(step.мережа,step.latestEio,step.now,step.atomicFault,step.readErrorFile));
+      let код = 0;
+      try {
+        execFileSync(process.execPath,
+          ['--import', 'file:///' + гачокФайл.replace(/\\/g, '/'), 'scripts/collect.mjs'],
+          { cwd: корінь, stdio: 'pipe', timeout: 120000 });
+      } catch (e) {
+        код = e.status ?? 1;
+        if((step.latestEio || step.atomicFault) && !String(e.stderr).includes('synthetic atomic EIO before rename')) throw e;
+      }
+      const лог = читати('collect-log.json');
+      results.push({код,temps:readdirSync(path.join(корінь,'public/data')).filter(n=>n.endsWith('.tmp')),latest:читати('latest.json'),latestRaw:raw('latest.json'),historyRaw:raw('history.json'),factors:читати('factors.json'),news:читати('news.json'),історія:читати('history.json'),журнал:лог?.runs?.at(-1)??null});
+    }
+    return {...results.at(-1),етапи:results};
   } finally {
+    if(path.dirname(path.resolve(корінь))!==path.resolve(tmpdir()) || !path.basename(корінь).startsWith('diesel-collect-')) throw Error('unexpected cleanup target');
     rmSync(корінь, { recursive: true, force: true });
   }
 }
