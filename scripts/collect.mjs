@@ -2,7 +2,8 @@
 // новини (RSS) і дописує історію у public/data/*.json.
 // Запуск: node scripts/collect.mjs  (локально або з GitHub Actions за розкладом)
 
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, open, rename, unlink, lstat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -54,6 +55,77 @@ async function retry(name, fn, tries = 3) {
 
 function kyivToday() {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Kyiv' }).format(new Date());
+}
+
+// ISO calendar day, not just its shape: Date can roll impossible days into the next month.
+function validIsoDay(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value ? value : null;
+}
+
+// A committed Minfin average is a price watermark even if the latest write failed.
+// A network-only row is not evidence that the day's national average was accepted.
+function acceptedHistoryPriceDate(history, today) {
+  if (!Array.isArray(history?.days)) return null;
+  let newest = null;
+  for (const row of history.days) {
+    const date = validIsoDay(row?.date);
+    const dp = row?.avg?.dp;
+    if (row?.source !== 'minfin' || !date || date > today ||
+        typeof dp !== 'number' || !Number.isFinite(dp) || dp < 5 || dp > 500) continue;
+    if (!newest || date > newest) newest = date;
+  }
+  return newest;
+}
+
+// Price state is authoritative; only a genuinely missing file can initialize an empty state.
+const objectRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+async function readPriceState(file, fallback, valid) {
+  let raw;
+  try { raw = await readFile(path.join(DATA_DIR, file), 'utf-8'); }
+  catch (error) {
+    if (error?.code === 'ENOENT') return { value: fallback, error: null };
+    return { value: null, error: 'read-error' };
+  }
+  let value;
+  try { value = JSON.parse(raw); }
+  catch { return { value: null, error: 'invalid-json' }; }
+  return valid(value) ? { value, error: null } : { value: null, error: 'invalid-schema' };
+}
+
+// A single-file atomic replacement: no direct truncation of the public filename.
+// A crash can leave an orphan temp; only this invocation's exclusively created temp
+// is removed on ordinary failure. Directory fsync is used on Linux, not on Windows.
+async function writePriceJson(file, value) {
+  const target = path.join(DATA_DIR, file);
+  const temp = path.join(DATA_DIR, `.${file}.${process.pid}.${randomUUID()}.tmp`);
+  let existing = null;
+  try { existing = await lstat(target); }
+  catch (error) { if (error?.code !== 'ENOENT') throw error; }
+  if (existing && !existing.isFile()) throw new Error('Price target is not a regular file');
+  const mode = existing ? existing.mode & 0o777 : 0o666;
+  let handle = null, ownsTemp = false;
+  try {
+    handle = await open(temp, 'wx', mode);
+    ownsTemp = true;
+    if (existing && process.platform !== 'win32') await handle.chmod(mode);
+    await handle.writeFile(JSON.stringify(value), 'utf8');
+    await handle.sync();
+    await handle.close();
+    handle = null;
+    await rename(temp, target);
+    ownsTemp = false;
+    if (process.platform === 'linux') {
+      const directory = await open(DATA_DIR, 'r');
+      try { await directory.sync(); } finally { await directory.close(); }
+    }
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    if (ownsTemp) await unlink(temp).catch(error => {
+      if (error?.code !== 'ENOENT') console.error('Price temp cleanup failed; manual review required');
+    });
+  }
 }
 
 async function readJson(file, fallback) {
@@ -127,7 +199,8 @@ async function main() {
     console.log(`::warning title=Збір цін::${текст}`);
   };
 
-  const prev = await readJson('latest.json', null);
+  const latestState = newsOnly ? { value: null, error: null } : await readPriceState('latest.json', null, value => objectRecord(value) && Object.hasOwn(value, 'date'));
+  const prev = latestState.value;
   const prevFactors = await readJson('factors.json', { days: [] });
   const останнє = поле => {
     for (let i = prevFactors.days.length - 1; i >= 0; i--) {
@@ -213,8 +286,7 @@ async function main() {
     if (звірка.зняти.includes('матриця')) detail = null;
   }
 
-  if (!newsOnly && !averages && !detail && !tmNetworks)
-    throw new Error('Жодне джерело цін недоступне — історію не оновлено');
+  const priceSourcesUnavailable = !newsOnly && !averages && !detail && !tmNetworks;
 
   // Ціни по мережах: пряма таблиця /tm/ надійніша за медіану по областях,
   // яку доводилось рахувати зі старої матриці. Медіану лишаємо запасним шляхом.
@@ -222,8 +294,29 @@ async function main() {
 
   // Дата даних — зі сторінки мінфіну (вона оновлюється ~опівдні за Києвом;
   // вранці сторінка ще показує вчорашні ціни, і їх треба писати під вчорашньою датою)
-  const pageDate = датаДаних ?? today;
-  if (pageDate !== today) log(`Увага: мінфін ще показує дані за ${pageDate}`);
+  const pageDate = validIsoDay(датаДаних);
+  const invalidIncomingPriceDate = !newsOnly && pageDate === null;
+  const futureIncomingPriceDate = !newsOnly && pageDate !== null && pageDate > today;
+  if (invalidIncomingPriceDate) тривога("Ціни: немає дійсної дати джерела — latest/history не змінюю");
+  if (futureIncomingPriceDate) тривога(`Ціни: дата джерела ${pageDate} у майбутньому за Києвом — latest/history не змінюю`);
+  const retainedPriceDate = validIsoDay(prev?.date);
+  const historyState = newsOnly ? { value: null, error: null } : await readPriceState('history.json', { days: [] }, value => objectRecord(value) && Array.isArray(value.days) && value.days.every(row => objectRecord(row) && typeof row.date === 'string'));
+  const history = historyState.value;
+  const priceStateErrors = [ ['latest.json', latestState.error], ['history.json', historyState.error] ].filter(([, error]) => error);
+  for (const [file, error] of priceStateErrors) тривога(`Ціни: ${file} (${error}) — latest/history не змінюю; потрібна перевірка`);
+  if (priceSourcesUnavailable) тривога('Жодне джерело цін недоступне — історію не оновлено');
+  const historyPriceDate = acceptedHistoryPriceDate(history, today);
+  const historyAheadOfLatest = historyPriceDate !== null && (!retainedPriceDate || historyPriceDate > retainedPriceDate);
+  const priceWatermarkDate = [retainedPriceDate, historyPriceDate].filter(Boolean).sort().at(-1) ?? null;
+  if (historyAheadOfLatest) тривога(`Ціни: history містить прийняту середню за ${historyPriceDate}, а latest має ${retainedPriceDate ?? "відсутню дату"} — очікую джерела не старші за history, latest не реконструюю`);
+  const invalidRetainedPriceDate = !newsOnly && prev !== null && retainedPriceDate === null;
+  const futureRetainedPriceDate = !newsOnly && retainedPriceDate !== null && retainedPriceDate > today;
+  if (invalidRetainedPriceDate) тривога('Ціни: збережена дата latest.json не є календарною ISO-датою — ігнорую її як межу оновлення');
+  if (futureRetainedPriceDate) тривога(`Ціни: збережена дата ${retainedPriceDate} у майбутньому — не скидаю без перевірки`);
+  const stalePriceSnapshot = !newsOnly && pageDate !== null && priceWatermarkDate !== null && pageDate < priceWatermarkDate;
+  const priceWritesDeferred = stalePriceSnapshot || futureRetainedPriceDate || invalidIncomingPriceDate || futureIncomingPriceDate || priceStateErrors.length > 0 || priceSourcesUnavailable;
+  if (stalePriceSnapshot) тривога(`Ціни: джерела за ${pageDate} старші за прийняту дату ${priceWatermarkDate} — latest/history не змінюю`);
+  if (pageDate !== null && pageDate !== today) log(`Увага: мінфін ще показує дані за ${pageDate}`);
 
   // ⚠️ Рішення про карту мереж приймаємо ОДИН раз і ДО запису файлів — інакше
   // в history.json потрапляв би обвалений набір, а в latest.json підставлена
@@ -232,7 +325,7 @@ async function main() {
     свіжі: networks,
     попередні: prev?.networks ?? null,
     дата: pageDate,
-    попередняДата: prev?.networksDate ?? prev?.date ?? null,
+    попередняДата: prev?.networksDate ?? retainedPriceDate,
   });
   // ⚠️ Викид окремої мережі знімаємо з ОБРАНОЇ карти — свіжої (з /tm/ чи з
   // запасної матриці /detail/) або попередньої, яку лишили через обвал. Фільтр
@@ -251,8 +344,9 @@ async function main() {
     log(`Увага: карта мереж не оновилась, лишається за ${вибір.дата ?? 'невідому дату'}`);
 
   // ── history.json: одна точка на день ──
-  if (!newsOnly) {
-    const history = await readJson('history.json', { days: [] });
+  // Stale pages are not a backfill request. Preserve prior history byte-for-byte;
+  // current independent factors/news are still collected below.
+  if (!newsOnly && !priceWritesDeferred) {
     const entry = {
       date: pageDate,
       source: 'minfin',
@@ -268,7 +362,7 @@ async function main() {
     else history.days.push(entry);
     history.days.sort((a, b) => a.date.localeCompare(b.date));
     history.updated = new Date().toISOString();
-    await writeFile(path.join(DATA_DIR, 'history.json'), JSON.stringify(history));
+    await writePriceJson('history.json', history);
     log(`history.json: ${history.days.length} днів`);
   }
 
@@ -276,7 +370,7 @@ async function main() {
   // ⚠️ latest.json — лише зі СВІЖОЮ середньою. Без неї сайт лишився б без головної
   // ціни (сторінку середніх могли зняти звірка чи дата), тож краще вчорашній
   // цілий знімок; свіжі мережі дня при цьому все одно лягають в історію.
-  if (averages) {
+  if (averages && !priceWritesDeferred) {
     // Якщо розбивки цього разу немає — лишаємо попередню разом із датою, коли
     // її востаннє бачили. Інакше 200+ SEO-сторінок і карта мереж просто зникнуть
     // із сайту, а це гірше за трохи застарілі цифри з чесною позначкою.
@@ -286,7 +380,7 @@ async function main() {
     // інакше — дата тієї старої матриці, яку лишаємо. (З 28.07 по вересень 2026
     // /detail/ не публікувався і матриця стояла; тепер його повернули.)
     // Середні по областях беремо з /reg/.
-    const breakdownDate = detail ? pageDate : prev?.breakdownDate ?? prev?.date;
+    const breakdownDate = detail ? pageDate : prev?.breakdownDate ?? retainedPriceDate;
 
     const latest = {
       date: pageDate,
@@ -305,20 +399,20 @@ async function main() {
       ...(eur !== null && { eur }),
       ...(brent !== null && { brent }),
     };
-    await writeFile(path.join(DATA_DIR, 'latest.json'), JSON.stringify(latest));
+    await writePriceJson('latest.json', latest);
     log(
       `latest.json: ${keepNetworks ? Object.keys(keepNetworks).length : 0} мереж (${tmNetworks ? '/tm/' : 'зі старих даних'}), ` +
         `${regionAvg ? Object.keys(regionAvg).length : 0} областей (/reg/)` +
         (detail ? '' : `, матриця область×мережа заморожена на ${breakdownDate}`)
     );
-  } else if (!newsOnly && prev?.networks) {
+  } else if (!newsOnly && !priceWritesDeferred && prev?.networks) {
     // ⚠️ Свіжої середньої немає — latest.json лишається вчорашнім. Але викид у
     // ньому не мусить пережити цей запуск: вчорашня карта теж проходить фільтр,
     // а все інше (дата, середня, позначки) лишається як було. Без цього фільтр
     // рапортував про викид, а людям і далі показувалось 10 (короткий захід Astra 27.09).
     const staleClean = викидиМереж(prev.networks);
     if (staleClean.причини.length) {
-      await writeFile(path.join(DATA_DIR, 'latest.json'), JSON.stringify({ ...prev, networks: staleClean.мережі }));
+      await writePriceJson('latest.json', { ...prev, networks: staleClean.мережі });
       log(`latest.json: без свіжої середньої лишаю вчорашній знімок, прибрано викидів: ${staleClean.причини.length}`);
     }
   }
@@ -367,12 +461,23 @@ async function main() {
       // й тоді, коли в latest.json лягав null: прапорець ставився по факту
       // відповіді, а не по придатності числа. І свого прапорця в EUR не було
       // взагалі — його відсутність нічого не означала.
-      ok: { detail: !!detail, averages: !!averages, usd: usd !== null,
+      priceDataDate: pageDate,
+      priceSnapshotPublished: !!averages && !priceWritesDeferred,
+      priceHistoryUpdated: !priceWritesDeferred,
+      ...(invalidIncomingPriceDate && { invalidIncomingPriceDate: true }),
+      ...(futureIncomingPriceDate && { futureIncomingPriceDate: true }),
+      ...(priceStateErrors.length && { priceStateErrors: Object.fromEntries(priceStateErrors) }),
+      ...(priceSourcesUnavailable && { priceSourcesUnavailable: true }),
+      ...(stalePriceSnapshot && { stalePriceSnapshot: true, retainedLatestDate: retainedPriceDate, priceWatermarkDate }),
+      ...(historyAheadOfLatest && { historyAheadOfLatest: true, acceptedHistoryDate: historyPriceDate }),
+      ...(invalidRetainedPriceDate && { invalidRetainedPriceDate: true }),
+      ...(futureRetainedPriceDate && { futureRetainedPriceDate: true }),
+      ok: { detail: !!detail && !priceWritesDeferred, averages: !!averages && !priceWritesDeferred, usd: usd !== null,
             eur: eur !== null, brent: brent !== null,
             news: !!news?.items?.length,
             // ⚠️ Окремий прапорець: свіжа карта мереж чи підставлена попередня.
             // Без нього «одна мережа замість тридцяти шести» не лишала сліду.
-            networks: вибір.свіжі },
+            networks: вибір.свіжі && !priceWritesDeferred },
       ...(вибір.обвал && { обвалМереж: { було: вибір.було, стало: вибір.стало } }),
       ...(тривоги.length && { тривоги }),
     });
@@ -380,7 +485,10 @@ async function main() {
     await writeFile(path.join(DATA_DIR, 'collect-log.json'), JSON.stringify(runlog));
   }
 
-  log('Готово');
+  if (priceStateErrors.length || priceSourcesUnavailable || invalidIncomingPriceDate) {
+    process.exitCode = 1;
+    log('Збір завершено частково, ціни не оновлено — потрібна перевірка');
+  } else log('Готово');
 }
 
 main().catch(e => {
