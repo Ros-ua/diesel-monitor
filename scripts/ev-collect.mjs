@@ -66,22 +66,43 @@ function sockets(tags) {
   return out;
 }
 
+// A separate European instance permits normal automated use without an API key.
+// See https://ovp.dresel.systems/en/faq.html. One fallback request at most;
+// never use another instance to bypass an access denial or a rate limit.
+const FALLBACK_ENDPOINT = 'https://ovp.dresel.systems/api/interpreter';
+const GATEWAY_STATUS = new Set([502, 503, 504]);
+
 export async function overpass(query, validate, { fetchFn = fetch, sleep = ms => new Promise(r => setTimeout(r, ms)), timeoutMs = 150_000 } = {}) {
   let lastErr;
+  let consecutiveGateways = 0;
   for (let attempt = 0; attempt < 3; attempt++) {
+    const fallback = attempt === 2 && consecutiveGateways === 2;
+    const url = fallback ? FALLBACK_ENDPOINT : ENDPOINT;
+    let status;
     try {
-      const res = await fetchFn(ENDPOINT, {
+      const res = await fetchFn(url, {
         signal: AbortSignal.timeout(timeoutMs),
+        redirect: 'error',
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'diesel-monitor-ev (https://github.com/Ros-ua/diesel-monitor)' },
         body: 'data=' + encodeURIComponent(query),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        status = res.status;
+        throw new Error(`HTTP ${status}`);
+      }
+      if (res.status === 206) throw new Error('partial HTTP 206 response');
       const data = await res.json();
-      return validate(data);
+      const stations = validate(data, { fallback });
+      if (fallback) console.log(`overpass ${url}: validated fallback accepted`);
+      return stations;
     } catch (e) {
       lastErr = e;
-      console.log(`overpass ${ENDPOINT} (спроба ${attempt + 1}): ${e.message}`);
+      consecutiveGateways = !fallback && GATEWAY_STATUS.has(status) ? consecutiveGateways + 1 : 0;
+      console.log(`overpass ${url} (спроба ${attempt + 1}): ${e.message}`);
+      // A client error, especially 429/401/403, is not permission to retry
+      // on this or another service. Retain the last valid snapshot.
+      if (status >= 400 && status < 500) throw lastErr;
     }
     if (attempt < 2) await sleep(8000 * (attempt + 1));
   }
@@ -130,10 +151,85 @@ export function parseStations(data, previousCount, now = Date.now()) {
   return stations;
 }
 
+// A regional mirror is optional, not authority to replace good data with a
+// smaller or geographically inconsistent snapshot. Preserve the normal
+// primary's existing validation/mapping; be deliberately conservative here.
+function validateFallback(data, stations, previous) {
+  const counts = data.elements.at(-1).tags;
+  if (String(counts.ways) !== '0' || String(counts.relations) !== '0' ||
+      String(counts.total) !== String(counts.nodes)) throw new Error('fallback invalid final count metadata');
+  const priorAt = Date.parse(previous.updated);
+  const baseAt = Date.parse(data.osm3s.timestamp_osm_base);
+  const areasAt = Date.parse(data.osm3s.timestamp_areas_base);
+  if (!Number.isFinite(areasAt) || !Number.isFinite(priorAt) ||
+      baseAt < priorAt) throw new Error('fallback freshness cannot be established');
+  if (stations.length < previous.count) throw new Error('fallback station count below previous snapshot');
+  if (stations.length > Math.floor(previous.count * 1.25)) throw new Error('fallback station count growth exceeds safe limit');
+  const key = s => `${Math.round(s.lat * 1e5)},${Math.round(s.lon * 1e5)}`;
+  const prior = new Map();
+  for (const s of previous.stations) {
+    if (!Number.isFinite(s?.lat) || !Number.isFinite(s?.lon)) throw new Error('invalid previous coordinates');
+    const k = key(s);
+    prior.set(k, (prior.get(k) || 0) + 1);
+  }
+  let matches = 0;
+  for (const s of stations) {
+    // Broad Ukraine bounds are only an anomaly guard; area membership is
+    // determined by the unchanged server-side administrative area query.
+    if (s.lat < 44 || s.lat > 53 || s.lon < 22 || s.lon > 41) throw new Error('fallback station outside expected bounds');
+    if ((s.name !== null && typeof s.name !== 'string') ||
+        (s.pw !== null && (!Number.isFinite(s.pw) || s.pw <= 0)) || !Array.isArray(s.sk)) throw new Error('fallback invalid station metadata');
+    const k = key(s);
+    const count = prior.get(k) || 0;
+    if (count > 0) {
+      matches++;
+      prior.set(k, count - 1);
+    }
+  }
+  if (matches < Math.ceil(previous.count * 0.9)) throw new Error('fallback geographically inconsistent with previous snapshot');
+
+  // Additional anomaly heuristics, not completeness proof. Permit changes to
+  // names, power and sockets, but not a widespread loss of known metadata.
+  // Network identity itself matters to the default known-network map filter;
+  // permit normal edits to up to 10% of previously known network records.
+  for (const [field, token] of [
+    ['network', s => typeof s.net === 'string' && s.net ? s.net : null],
+    ['name', s => typeof s.name === 'string' && s.name ? 'known' : null],
+    ['power', s => Number.isFinite(s.pw) && s.pw > 0 ? 'known' : null],
+    ['socket', s => Array.isArray(s.sk) && s.sk.length ? 'known' : null],
+  ]) {
+    const known = new Map();
+    let total = 0;
+    for (const s of previous.stations) {
+      const t = token(s);
+      if (t === null) continue;
+      const k = JSON.stringify([key(s), t]);
+      known.set(k, (known.get(k) || 0) + 1);
+      total++;
+    }
+    let kept = 0;
+    for (const s of stations) {
+      const t = token(s);
+      if (t === null) continue;
+      const k = JSON.stringify([key(s), t]);
+      const n = known.get(k) || 0;
+      if (n > 0) {
+        kept++;
+        known.set(k, n - 1);
+      }
+    }
+    if (kept < Math.ceil(total * 0.9)) throw new Error('fallback ' + field + ' metadata loss/inconsistency');
+  }
+}
+
 export async function main({ dataFile = path.join(DATA_DIR, 'ev-stations.json'), now, ...transport } = {}) {
   const previous = JSON.parse(await readFile(dataFile, 'utf8'));
   if (!Array.isArray(previous.stations) || previous.count !== previous.stations.length || previous.count <= 0) throw new Error('invalid previous snapshot');
-  const stations = await overpass(QUERY, data => parseStations(data, previous.count, now ?? Date.now()), transport);
+  const stations = await overpass(QUERY, (data, { fallback }) => {
+    const result = parseStations(data, previous.count, now ?? Date.now());
+    if (fallback) validateFallback(data, result, previous);
+    return result;
+  }, transport);
   const byNet = {};
   for (const s of stations) byNet[s.net || '—'] = (byNet[s.net || '—'] || 0) + 1;
 
